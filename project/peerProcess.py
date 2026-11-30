@@ -37,6 +37,7 @@ class Peer:
     bitfield: Optional[bytearray] = field(default=None, repr=False)
 
     # protocol state
+    complete = False
     bytes_this_interval = 0
     they_choke_me: bool = True        # we start out choked
     i_choke_them: bool = True
@@ -90,7 +91,7 @@ def log_optimistic(f, myID, theirID):
     msg = "Peer " + str(myID) + " has the optimistically unchoked neighbor " + str(theirID) + "."
     log(f, msg)
 def log_complete(f,myID):
-    msg = "Peer " + myID + " has downloaded the complete file."
+    msg = "Peer " + str(myID) + " has downloaded the complete file."
 # helper function to fetch specific number of bytes (n) from socket
 def recv_exact(sock, n: int):
     buf = b""
@@ -369,17 +370,20 @@ listen_socket.listen()
 #   connect, send pack_handshake(), parse_handshake(recv_exact(32)), verify, log "makes a connection", add socket to socket_connections
 for peer in peers_before:
     peerSock = socket(AF_INET, SOCK_STREAM)
-    peerSock.connect((peer.host, peer.port))
+    
+    # Retry loop for missed connections
+    while True:
+        try:
+            peerSock.connect((peer.host, peer.port))
+            break
+        except ConnectionRefusedError:
+            time.sleep(1) 
 
     peerSock.sendall(pack_handshake(myPeerID))
     theirHeader, theirPeerID = parse_handshake(recv_exact(peerSock,32))
     
     # Verify
-    notValid = True
-    for peer in peers_before:
-        if(peer.id == theirPeerID and theirHeader == header):
-            notValid = False
-    if(notValid):
+    if theirPeerID != peer.id or theirHeader != header:
         print("Invalid connection to " + str(theirPeerID))
         sys.exit()
 
