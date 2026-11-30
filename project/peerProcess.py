@@ -6,7 +6,7 @@ from typing import Optional
 from enum import Enum
 import math, threading, time, sys, struct, random
 
-#Message Type Enum
+# Enum so I dont get confused
 class MsgType(Enum):
     CHOKE = 0
     UNCHOKE = 1
@@ -18,14 +18,13 @@ class MsgType(Enum):
     PIECE = 7
 
 
-# I am going to make a Peer class incase I want helper functions later
-# I regret not keeping this fully functional, this class is messy
+
 @dataclass
 class Peer:
     id: int
     host: str
     port: int
-    hasFile: bool
+    hasFile: bool # This is set by the cfg file
 
     # connection state, filled in once connected
     sock: Optional["socket"] = field(default=None, repr=False)
@@ -37,8 +36,8 @@ class Peer:
     bitfield: Optional[bytearray] = field(default=None, repr=False)
 
     # protocol state
-    complete: bool = False
-    bytes_this_interval: int = 0
+    complete: bool = False # This is set by complete bitfield
+    bytes_this_interval: int = 0  # Used for preferred neighbor
     they_choke_me: bool = True        # we start out choked
     i_choke_them: bool = True
     they_interested: bool = False
@@ -48,15 +47,15 @@ class Peer:
 # Create locks
 log_lock = threading.Lock()
 state_lock = threading.Lock()
+done = threading.Event() # Termination event
 
-done = threading.Event()
+# Termination method, set done if all peers including self are complete
 def check_done():
     with state_lock:
         everyone = is_complete(my_bitfield, cfg["NumPieces"]) and all(p.complete for p in peers)
     if everyone: done.set()
 
-# Preferred Neighbor Selection
-
+# Neighbors and Choking
 preferred = []     # current preferred neighbors (list of Peer)
 optimistic = None                 # current optimistically unchoked neighbor (Peer or None)
 
@@ -68,19 +67,18 @@ def choke_peer(peer):
     with state_lock: peer.i_choke_them = True
     send_message(peer, MsgType.CHOKE)
 
+# Preferred Neighbor Selection
 def preferred_loop():
     global preferred
-    old_preferred = preferred
-
-    # Shutdown check
-    while not done.is_set():
+    old_preferred = preferred # init old_preferred
+    while not done.is_set(): # Shutdown check
         time.sleep(cfg["UnchokingInterval"])
-        # Lock state while we select prefered neighbors
+        # Lock state while we select prefered neighbors and reset peer bytes_this_interval
         with state_lock:
             candidates = [p for p in peers if p.they_interested]
-            # shuffle first so the stable sort below breaks ties randomly
-            random.shuffle(candidates)
-            # If we have the whole file, pick randomly, else sort by transmission rate
+            random.shuffle(candidates) # shuffle first so the stable sort below breaks ties randomly
+
+            # If we already have the whole file, pick randomly, else sort by transmission rate and pick highest rate
             if not is_complete(my_bitfield, cfg["NumPieces"]):
                 candidates.sort(key=lambda p: p.bytes_this_interval, reverse=True)
             preferred = candidates[:cfg["NumberOfPreferredNeighbors"]]
@@ -89,10 +87,9 @@ def preferred_loop():
         # apply changes outside the lock, unchoke/choke calls blockign send_message
         for p in peers:
             # Keep those who are preferred/optimistically unchoked and unchoke if not already unchoked
-            # choke those who are not kept and currently unchoked
             keep = (p in preferred) or (p is optimistic)
             if keep and p.i_choke_them: unchoke_peer(p)
-            elif not keep and not p.i_choke_them: choke_peer(p)
+            elif not keep and not p.i_choke_them: choke_peer(p) # choke those who are not kept and currently unchoked
         # Only log_preferred if there is a change to the preferred list
         if set(p.id for p in old_preferred) != set(p.id for p in preferred):
             log_preferred(logFile, myPeerID, [p.id for p in preferred])
@@ -101,16 +98,18 @@ def preferred_loop():
 
 def optimistic_loop():
     global optimistic
-    while not done.is_set():
+    while not done.is_set(): # Shutdown Check
         time.sleep(cfg["OptimisticUnchokingInterval"])
+        # lock while we set global optimistic
         with state_lock:
+            # Only can optimistic unchoke if we currently have them choked and they are interested
             choices = [p for p in peers if p.i_choke_them and p.they_interested]
             optimistic = random.choice(choices) if choices else None
         if optimistic is not None:
             unchoke_peer(optimistic)
             log_optimistic(logFile, myPeerID, optimistic.id)
 
-# Log formatting Helpers
+# Log formatting Helpers, basic string concat
 def log(f, msg):
     with log_lock:
         f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}: {msg}\n")
@@ -148,6 +147,7 @@ def log_optimistic(f, myID, theirID):
 def log_complete(f,myID):
     msg = "Peer " + str(myID) + " has downloaded the complete file."
     log(f, msg)
+
 # helper function to fetch specific number of bytes (n) from socket
 def recv_exact(sock, n: int):
     buf = b""
@@ -195,13 +195,18 @@ def parse_peerinfo():
     
     return peers
 
-# Load File for Sharing
+# Load File Dict for Sharing
 def load_file():
     with open(f"peer_{myPeerID}/{cfg['FileName']}", "rb") as f:
         data = f.read()
     piece_size = cfg["PieceSize"]
     num_pieces = cfg["NumPieces"]
-    return {i: data[i*piece_size:(i+1)*piece_size] for i in range(num_pieces)}
+    result = {}
+    for i in range(num_pieces): # I had a dict comprehension here before but it was honestly hard to follow the logic
+        start = i * piece_size
+        stop = (i + 1) * piece_size
+        result[i] = data[start:stop] # grouping the list bytes into chunks
+    return result
 
 def save_file():
     # Reassemble the file from the pieces I downloaded, in index order
@@ -209,40 +214,44 @@ def save_file():
         for i in range(cfg["NumPieces"]):
             f.write(piece_index[i])
 
-# Handshake Formatting
+# Handshake Formatting Helpers
 header = b"P2PFILESHARINGPROJ"
 def pack_handshake(myPeerID):
-    return header + b"\x00" * 10 + struct.pack(">I", myPeerID)
+    return header + b"\x00" * 10 + struct.pack(">I", myPeerID) # header (uint so using ">I"), 10-byte zero bits, 4 byte peer ID
 def parse_handshake(handshake):
-    header = handshake[:18]
-    peerID = struct.unpack(">I", handshake[28:32])[0]
+    header = handshake[:18] # First 18 bytes are the header
+    peerID = struct.unpack(">I", handshake[28:32])[0] # bytes 28-32 are peerID which has to be unpacked
     return header, peerID
 
 # Message Helpers
 def send_message(peer, type: int, payload=b""):
-    msg = struct.pack(">IB", 1 + len(payload), type.value) + payload
+    # payload arrive prepacked or null, pack length header + 1 to include message type byte
+    # append prepacked payload
+    msg = struct.pack(">IB", 1 + len(payload), type.value) + payload 
+    # sending is a blocking operation in order to prevent corruption
     with peer.send_lock:
         peer.sock.sendall(msg)
 
 #Bitfield Helpers
+# return msgType, payload
 def read_message(sock):
-    length = struct.unpack(">I", recv_exact(sock,4))[0]
-    body = recv_exact(sock, length)
-    return body[0], body[1:]
+    length = struct.unpack(">I", recv_exact(sock,4))[0] # recieve length header which is int ">I" 4 bytes long
+    body = recv_exact(sock, length) # use length header to recieve the body of message
+    return body[0], body[1:] # First field after length is type, the rest is payload
 
 def make_bitfield(num_pieces, full=False):
-    bf = bytearray((num_pieces + 7) // 8)       # round up
+    bf = bytearray((num_pieces + 7) // 8)       # round up using floor division
     if full:
         for i in range(num_pieces):
-            set_piece(bf, i)                    # set one by one so spare bits stay 0
+            set_piece(bf, i)                    # fill bitfield if full
     return bf
 
 def has_piece(bf, i):
-    mask = 0b10000000 >> (i % 8)
-    return (bf[i // 8] & mask) != 0
+    mask = 0b10000000 >> (i % 8)    # position mask according to i
+    return (bf[i // 8] & mask) != 0 # check if poistion in bitfield is set
 
 def set_piece(bf, i):
-    mask = 0b10000000 >> (i % 8)
+    mask = 0b10000000 >> (i % 8)                # position mask according to i
     bf[i // 8] |= mask                          # modifies bf in place
 
 def count_pieces(bf):
@@ -252,13 +261,21 @@ def is_complete(bf, num_pieces):
     return count_pieces(bf) == num_pieces
 
 def has_interesting(mine, theirs):
-    # True if 'theirs' has at least one piece that 'mine' lacks
+    # True if 'theirs' (t) has any piece that 'mine' (m) lacks
     return any(t & ~m for m, t in zip(mine, theirs))
-
+# Can return None
 def pick_piece(peer):
     num_pieces = cfg["NumPieces"]
-    candidates = [i for i in range(num_pieces) if has_piece(peer.bitfield,i) and not has_piece(my_bitfield,i) and i not in requested]
-    return random.choice(candidates) if candidates else None
+    candidates = []
+    # Expanded inline because it didnt fit on my screen lol
+    # Find all pieces that the peer has, that I do not, and that I have not yet requested
+    for i in range(num_pieces):
+        if has_piece(peer.bitfield, i) and not has_piece(my_bitfield) and i not in requested:
+            candidates.append(i)
+    if candidates:
+        return random.choice(candidates)
+    else:
+        return None
 
 def request_next(peer):
     # Request a piece from peer if they've unchoked me, I have nothing outstanding with them, and they have something I need
@@ -286,7 +303,7 @@ def handle_connection(peer):
     except ConnectionError:
         pass                                # remote closed; thread exits
 
-# Interest Handeling
+# Most handlers are self explanitory, no messages sent in locks as they are blocking
 def on_bitfield(peer, payload):
     with state_lock:
         #peer.bitfield = Bitfield.from_bytes(payload, num_pieces)
@@ -322,28 +339,31 @@ def on_choke(peer):
             peer.outstanding = None
     
 def on_request(peer, payload):
-    i = struct.unpack(">I", payload)[0]
+    i = struct.unpack(">I", payload)[0] # unpack requested chunk index
     with state_lock:
         if peer.i_choke_them: return            # ignore requests from choked neighbors
         data = piece_index[i]
     send_message(peer, MsgType.PIECE, struct.pack(">I", i) + data)
 
 def on_piece(peer, payload):
-    i = struct.unpack(">I", payload[:4])[0]
-    data = payload[4:]
-    with state_lock:
+    i = struct.unpack(">I", payload[:4])[0] # chunk index
+    data = payload[4:] # chunk Recieved
+    with state_lock: # lock as we change bitfields and file data
+        # update piece_index dict as well as my bitfield 
         piece_index[i] = data
         set_piece(my_bitfield, i)
-        requested.discard(i)
-        peer.outstanding = None
-        peer.bytes_this_interval += len(data)
-        count = count_pieces(my_bitfield)
-        complete = is_complete(my_bitfield, cfg["NumPieces"])
+        requested.discard(i) # remove the recieved piece from the requested list
+        peer.outstanding = None # peer no longer has data outstanding
+        peer.bytes_this_interval += len(data) # record the ammount of data sent by this neighbor for preferred selection
+        count = count_pieces(my_bitfield) # for log
+        complete = is_complete(my_bitfield, cfg["NumPieces"]) # for log and file saving
     log_downloaded(logFile, myPeerID, peer.id, i, count)
     # next steps: broadcast `have`, update interest, request again
     for broadcastPeer in peers:
-        send_message(broadcastPeer, MsgType.HAVE, struct.pack(">I",i))
-        #print("My Bitfield: " + str(my_bitfield) + "\nTheir Bitfield (peer "+ str(broadcastPeer.id)+ "): " + str(broadcastPeer.bitfield))
+        send_message(broadcastPeer, MsgType.HAVE, struct.pack(">I",i)) # let other peers know about our new chunk
+        # print("My Bitfield: " + str(my_bitfield) + "\nTheir Bitfield (peer "+ str(broadcastPeer.id)+ "): " + str(broadcastPeer.bitfield))
+        # if the peer we are updating does not have intersting chunks anymore
+        # and we are currently interested, stop interest
         if (not has_interesting(my_bitfield,broadcastPeer.bitfield) and broadcastPeer.i_am_interested):
             send_message(broadcastPeer, MsgType.NOTINTERESTED)
             broadcastPeer.i_am_interested = False
@@ -351,11 +371,11 @@ def on_piece(peer, payload):
         save_file()
         log_complete(logFile, myPeerID)
     request_next(peer)      # no-op if I'm complete, they've choked me, or they have nothing new
-    check_done()
+    check_done()  
 
 def on_have(peer, payload):
     index = struct.unpack(">I", payload)[0]
-    with state_lock:
+    with state_lock: # lock for updating bitfields
         set_piece(peer.bitfield, index)
         peer.complete = is_complete(peer.bitfield, cfg["NumPieces"])
         wantThem = has_interesting(my_bitfield, peer.bitfield)
@@ -364,7 +384,8 @@ def on_have(peer, payload):
     log_have_from(logFile, myPeerID, peer.id, index)
     if sendInterested: send_message(peer, MsgType.INTERESTED)
     request_next(peer)
-    check_done()
+    check_done() # Check if all peers are complete for shutdown
+##### Startup Sequence
 # Determine which peer process is being run from the command line arg
 try:
     myPeerID: int = int(sys.argv[1])
@@ -381,6 +402,7 @@ peers = parse_peerinfo()
 #print(peers)
 
 # Make Peer lists for before and after my ID
+
 peers_before = []
 peers_after = []
 my_peer: Peer
