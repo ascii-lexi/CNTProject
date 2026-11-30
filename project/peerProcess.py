@@ -270,7 +270,7 @@ def pick_piece(peer):
     # Expanded inline because it didnt fit on my screen lol
     # Find all pieces that the peer has, that I do not, and that I have not yet requested
     for i in range(num_pieces):
-        if has_piece(peer.bitfield, i) and not has_piece(my_bitfield) and i not in requested:
+        if has_piece(peer.bitfield, i) and not has_piece(my_bitfield, i) and i not in requested:
             candidates.append(i)
     if candidates:
         return random.choice(candidates)
@@ -330,7 +330,7 @@ def on_unchoke(peer):
     request_next(peer)
 
 def on_choke(peer):
-    log_choked_by(logFile, peer.id, myPeerID, peer.id)
+    log_choked_by(logFile, peer.id, myPeerID)
     with state_lock:
         peer.they_choke_me = True
         # any outstanding request will never be answered so remove it from `requested`

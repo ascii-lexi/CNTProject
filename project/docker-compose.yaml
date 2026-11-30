@@ -1,0 +1,43 @@
+# Six peers, one container each, all started from the project directory.
+# Run from ~/project/ (the folder holding peerProcess.py, Common.cfg, PeerInfo.cfg).
+
+# Settings shared by every peer (YAML anchor, merged into each service with <<: *peer)
+x-peer: &peer
+  image: python:3.11-slim
+  working_dir: /app                  # peerProcess reads ./Common.cfg and writes ./log_peer_X.log here
+  user: "1000:1000"                  # run as your host user so logs/files aren't root-owned (check with `id`)
+  environment:
+    PYTHONUNBUFFERED: "1"            # show print() output immediately in `docker compose logs`
+  volumes:
+    - .:/app                         # project dir; each peer only touches its own peer_[ID]/ subdir
+
+services:
+  peer1001:
+    <<: *peer
+    command: python3 peerProcess.py 1001
+
+  # depends_on enforces the start order the spec requires (each peer connects to the ones before it)
+  peer1002:
+    <<: *peer
+    command: python3 peerProcess.py 1002
+    depends_on: [peer1001]
+
+  peer1003:
+    <<: *peer
+    command: python3 peerProcess.py 1003
+    depends_on: [peer1002]
+
+  peer1004:
+    <<: *peer
+    command: python3 peerProcess.py 1004
+    depends_on: [peer1003]
+
+  peer1005:
+    <<: *peer
+    command: python3 peerProcess.py 1005
+    depends_on: [peer1004]
+
+  peer1006:
+    <<: *peer
+    command: python3 peerProcess.py 1006
+    depends_on: [peer1005]
