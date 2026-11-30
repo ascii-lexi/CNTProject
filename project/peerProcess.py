@@ -47,13 +47,14 @@ class Peer:
 # Create locks
 log_lock = threading.Lock()
 state_lock = threading.Lock()
+saved = threading.Event() # File Save complete
 done = threading.Event() # Termination event
 
 # Termination method, set done if all peers including self are complete
 def check_done():
     with state_lock:
         everyone = is_complete(my_bitfield, cfg["NumPieces"]) and all(p.complete for p in peers)
-    if everyone: done.set()
+    if everyone and saved.is_set: done.set()
 
 # Neighbors and Choking
 preferred = []     # current preferred neighbors (list of Peer)
@@ -330,7 +331,7 @@ def on_unchoke(peer):
     request_next(peer)
 
 def on_choke(peer):
-    log_choked_by(logFile, peer.id, myPeerID)
+    log_choked_by(logFile, myPeerID, peer.id)
     with state_lock:
         peer.they_choke_me = True
         # any outstanding request will never be answered so remove it from `requested`
@@ -349,6 +350,13 @@ def on_piece(peer, payload):
     i = struct.unpack(">I", payload[:4])[0] # chunk index
     data = payload[4:] # chunk Recieved
     with state_lock: # lock as we change bitfields and file data
+        if has_piece(my_bitfield, i):  # duplicate responses should be ignored
+            peer.outstanding = None
+            duplicate = True
+        else:
+            duplicate = False
+            piece_index[i] = data
+            set_piece(my_bitfield, i)
         # update piece_index dict as well as my bitfield 
         piece_index[i] = data
         set_piece(my_bitfield, i)
@@ -357,6 +365,9 @@ def on_piece(peer, payload):
         peer.bytes_this_interval += len(data) # record the ammount of data sent by this neighbor for preferred selection
         count = count_pieces(my_bitfield) # for log
         complete = is_complete(my_bitfield, cfg["NumPieces"]) # for log and file saving
+    if duplicate: # duplicate responses should be ignored
+        request_next(peer)
+        return
     log_downloaded(logFile, myPeerID, peer.id, i, count)
     # next steps: broadcast `have`, update interest, request again
     for broadcastPeer in peers:
@@ -369,6 +380,7 @@ def on_piece(peer, payload):
             broadcastPeer.i_am_interested = False
     if complete:
         save_file()
+        saved.set()
         log_complete(logFile, myPeerID)
     request_next(peer)      # no-op if I'm complete, they've choked me, or they have nothing new
     check_done()  
@@ -425,6 +437,7 @@ my_bitfield = make_bitfield(cfg["NumPieces"] ,my_peer.hasFile)
 piece_index = {}
 if(my_peer.hasFile):
     piece_index=load_file()
+    saved.set() # prevents seeder from blocking
 
 # Create dict of requested pieces
 requested = set()
