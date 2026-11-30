@@ -37,8 +37,8 @@ class Peer:
     bitfield: Optional[bytearray] = field(default=None, repr=False)
 
     # protocol state
-    complete = False
-    bytes_this_interval = 0
+    complete: bool = False
+    bytes_this_interval: int = 0
     they_choke_me: bool = True        # we start out choked
     i_choke_them: bool = True
     they_interested: bool = False
@@ -54,6 +54,61 @@ def check_done():
     with state_lock:
         everyone = is_complete(my_bitfield, cfg["NumPieces"]) and all(p.complete for p in peers)
     if everyone: done.set()
+
+# Preferred Neighbor Selection
+
+preferred = []     # current preferred neighbors (list of Peer)
+optimistic = None                 # current optimistically unchoked neighbor (Peer or None)
+
+# Choking message handlers
+def unchoke_peer(peer):
+    with state_lock: peer.i_choke_them = False
+    send_message(peer, MsgType.UNCHOKE)
+def choke_peer(peer):
+    with state_lock: peer.i_choke_them = True
+    send_message(peer, MsgType.CHOKE)
+
+def preferred_loop():
+    global preferred
+    old_preferred = preferred
+
+    # Shutdown check
+    while not done.is_set():
+        time.sleep(cfg["UnchokingInterval"])
+        # Lock state while we select prefered neighbors
+        with state_lock:
+            candidates = [p for p in peers if p.they_interested]
+            # shuffle first so the stable sort below breaks ties randomly
+            random.shuffle(candidates)
+            # If we have the whole file, pick randomly, else sort by transmission rate
+            if not is_complete(my_bitfield, cfg["NumPieces"]):
+                candidates.sort(key=lambda p: p.bytes_this_interval, reverse=True)
+            preferred = candidates[:cfg["NumberOfPreferredNeighbors"]]
+            for p in peers: p.bytes_this_interval = 0     # start measuring the next interval
+
+        # apply changes outside the lock, unchoke/choke calls blockign send_message
+        for p in peers:
+            # Keep those who are preferred/optimistically unchoked and unchoke if not already unchoked
+            # choke those who are not kept and currently unchoked
+            keep = (p in preferred) or (p is optimistic)
+            if keep and p.i_choke_them: unchoke_peer(p)
+            elif not keep and not p.i_choke_them: choke_peer(p)
+        # Only log_preferred if there is a change to the preferred list
+        if set(p.id for p in old_preferred) != set(p.id for p in preferred):
+            log_preferred(logFile, myPeerID, [p.id for p in preferred])
+        old_preferred = preferred
+
+
+def optimistic_loop():
+    global optimistic
+    while not done.is_set():
+        time.sleep(cfg["OptimisticUnchokingInterval"])
+        with state_lock:
+            choices = [p for p in peers if p.i_choke_them and p.they_interested]
+            optimistic = random.choice(choices) if choices else None
+        if optimistic is not None:
+            unchoke_peer(optimistic)
+            log_optimistic(logFile, myPeerID, optimistic.id)
 
 # Log formatting Helpers
 def log(f, msg):
@@ -92,6 +147,7 @@ def log_optimistic(f, myID, theirID):
     log(f, msg)
 def log_complete(f,myID):
     msg = "Peer " + str(myID) + " has downloaded the complete file."
+    log(f, msg)
 # helper function to fetch specific number of bytes (n) from socket
 def recv_exact(sock, n: int):
     buf = b""
@@ -237,6 +293,7 @@ def on_bitfield(peer, payload):
         peer.bitfield = bytearray(payload)
         am_interested = has_interesting(my_bitfield, peer.bitfield)
         peer.i_am_interested = am_interested
+        peer.complete = is_complete(peer.bitfield,cfg["NumPieces"])
     if (am_interested):
         send_message(peer, MsgType.INTERESTED)
     else:
@@ -245,10 +302,6 @@ def on_bitfield(peer, payload):
 def on_interested(peer):
     with state_lock: peer.they_interested = True
     log_received_interested(logFile,myPeerID,peer.id)        # "Peer X received the 'interested' message from Y."
-
-    # TODO: replace with preferred/optimistic neighbor selection
-    send_message(peer, MsgType.UNCHOKE)
-    peer.i_choke_them = False
 
 def on_not_interested(peer):
     with state_lock: peer.they_interested = False
@@ -260,7 +313,7 @@ def on_unchoke(peer):
     request_next(peer)
 
 def on_choke(peer):
-    log_choked_by(peer.id, myPeerID, peer.id)
+    log_choked_by(logFile, peer.id, myPeerID, peer.id)
     with state_lock:
         peer.they_choke_me = True
         # any outstanding request will never be answered so remove it from `requested`
@@ -335,6 +388,7 @@ my_peer: Peer
 #split out this peer information while creating lists
 for peer in peers:
     peer.bitfield = make_bitfield(cfg["NumPieces"])
+    peer.complete = peer.hasFile
     if(peer.id < myPeerID):
         peers_before.append(peer)
     elif(peer.id == myPeerID):
@@ -424,7 +478,12 @@ for peer in peers:
 # Start connection handler for each peer (excluding this peer)
 for peer in peers:
     threading.Thread(target=handle_connection, args=(peer,), daemon=True).start()
+threading.Thread(target=preferred_loop, daemon=True).start()
+threading.Thread(target=optimistic_loop, daemon=True).start()
 
-# This keeps our background handler threads running until we implement shutdown logic   
-while True:
-    time.sleep(1)
+done.wait() # parent waits for done value to be set
+time.sleep(3) # wait for final blocking messages to send
+for p in peers:
+    p.sock.close()
+logFile.close()
+sys.exit()
